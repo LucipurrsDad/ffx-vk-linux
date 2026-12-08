@@ -35,6 +35,14 @@ __attribute__((visibility("default"))) const char* ffxvkError(void);
 // amd_fidelityfx_upscaler_vk.dll holds both models and this cannot fail)
 __attribute__((visibility("default"))) int ffxvkFsr4Model(const char* model);
 
+// FFXVK_TRACE_RING=1: an in-memory trace of the DLL's synchronisation (diagnostics; off by default). The program may add
+// its own notes and submissions, and dump the trace (with the current values of the timeline semaphores seen) to stderr.
+#include "ffx_vk_linux_stats.h"
+__attribute__((visibility("default"))) int ffxvkTraceEnabled(void);
+__attribute__((visibility("default"))) void ffxvkTraceNote(const char* text);
+__attribute__((visibility("default"))) void ffxvkTraceSubmit(const char* who, VkQueue queue, uint32_t count, const VkSubmitInfo* submits);
+__attribute__((visibility("default"))) void ffxvkTraceDump(VkDevice device, PFN_vkGetSemaphoreCounterValue counterValue, unsigned last);
+
 #ifdef __cplusplus
 }
 #endif

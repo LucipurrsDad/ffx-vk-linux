@@ -1,0 +1,56 @@
+; Minimal compute shader (written from the SPIR-V spec, no third-party code): OpImageFetch of a 64-bit unsigned
+; texel from a *sampled* image (Sampled = 1, format Unknown), the result written to a storage buffer.
+; Used to check RADV's SPIR-V -> NIR handling of 64-bit sampled image reads (SPV_EXT_shader_image_int64).
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability Int64ImageEXT
+               OpExtension "SPV_EXT_shader_image_int64"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid %tex %out
+               OpExecutionMode %main LocalSize 8 8 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %rta ArrayStride 8
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Out Block
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+      %ulong = OpTypeInt 64 0
+     %v2uint = OpTypeVector %uint 2
+      %v2int = OpTypeVector %int 2
+     %v3uint = OpTypeVector %uint 3
+    %v4ulong = OpTypeVector %ulong 4
+      %int_0 = OpConstant %int 0
+     %uint_0 = OpConstant %uint 0
+     %uint_8 = OpConstant %uint 8
+   %p_in_v3u = OpTypePointer Input %v3uint
+        %gid = OpVariable %p_in_v3u Input
+        %img = OpTypeImage %ulong 2D 0 0 0 1 Unknown
+      %p_img = OpTypePointer UniformConstant %img
+        %tex = OpVariable %p_img UniformConstant
+        %rta = OpTypeRuntimeArray %ulong
+        %Out = OpTypeStruct %rta
+      %p_out = OpTypePointer StorageBuffer %Out
+        %out = OpVariable %p_out StorageBuffer
+    %p_ulong = OpTypePointer StorageBuffer %ulong
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %id = OpLoad %v3uint %gid
+       %idxy = OpVectorShuffle %v2uint %id %id 0 1
+      %coord = OpBitcast %v2int %idxy
+          %t = OpLoad %img %tex
+          %v = OpImageFetch %v4ulong %t %coord Lod %int_0
+         %v0 = OpCompositeExtract %ulong %v 0
+          %x = OpCompositeExtract %uint %id 0
+          %y = OpCompositeExtract %uint %id 1
+         %yw = OpIMul %uint %y %uint_8
+          %i = OpIAdd %uint %yw %x
+        %dst = OpAccessChain %p_ulong %out %int_0 %i
+               OpStore %dst %v0
+               OpReturn
+               OpFunctionEnd

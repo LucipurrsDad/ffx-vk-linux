@@ -42,6 +42,7 @@ struct Smoke {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer command = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
+    VkQueryPool timing = VK_NULL_HANDLE;
 
     Smoke(VkDevice d, VkPhysicalDevice p) : device(d), physicalDevice(p) {
         vkGetPhysicalDeviceMemoryProperties(p, &memoryProperties);
@@ -49,6 +50,7 @@ struct Smoke {
     ~Smoke() {
         // Includes early failures after a successful submit.
         vkDeviceWaitIdle(device);
+        if (timing) vkDestroyQueryPool(device, timing, nullptr);
         if (pool) vkDestroyCommandPool(device, pool, nullptr);
         for (auto& image : images) {
             if (image.image) vkDestroyImage(device, image.image, nullptr);
@@ -211,6 +213,19 @@ bool upscaleSmoke(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t que
         commands.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         commands.commandBufferCount = 1;
         checked(vkAllocateCommandBuffers(device, &commands, &smoke.command), "vkAllocateCommandBuffers");
+        uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
+        const auto timestampBits = families.at(queueFamily).timestampValidBits;
+        VkPhysicalDeviceProperties deviceProperties{};
+        vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
+        if (timestampBits) {
+            VkQueryPoolCreateInfo timing{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            timing.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            timing.queryCount = 2;
+            checked(vkCreateQueryPool(device, &timing, nullptr, &smoke.timing), "vkCreateQueryPool");
+        }
         const auto inputUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         smoke.image(0, VK_FORMAT_R32G32B32A32_SFLOAT, renderWidth, renderHeight, inputUsage);
         smoke.image(1, VK_FORMAT_R32_SFLOAT, renderWidth, renderHeight, inputUsage);
@@ -252,7 +267,7 @@ bool upscaleSmoke(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t que
         smoke.transition(3, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         smoke.submit();
-        for (uint32_t frame = 0; frame != 3; ++frame) {
+        auto runFrame = [&](uint32_t frame, bool reset) {
             smoke.begin();
             VkMemoryBarrier history{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             history.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -271,35 +286,64 @@ bool upscaleSmoke(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t que
             dispatch.motionVectorScale = {float(renderWidth), float(renderHeight)};
             dispatch.frameTimeDelta = 1000.0f / 60.0f;
             dispatch.preExposure = 1.0f;
-            dispatch.reset = frame == 0;
+            dispatch.reset = reset;
             dispatch.cameraNear = 0.1f;
             dispatch.cameraFar = 100.0f;
             dispatch.cameraFovAngleVertical = 1.04719755f;
             dispatch.viewSpaceToMetersFactor = 1.0f;
+            if (smoke.timing) {
+                vkCmdResetQueryPool(smoke.command, smoke.timing, 0, 2);
+                vkCmdWriteTimestamp(smoke.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, smoke.timing, 0);
+            }
             const ffxReturnCode_t result = ffxDispatch(context, &dispatch.header);
             if (result != FFX_API_RETURN_OK) throw std::runtime_error("ffxDispatch frame " + std::to_string(frame) + ": " + std::to_string(result));
+            if (smoke.timing) vkCmdWriteTimestamp(smoke.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, smoke.timing, 1);
             smoke.submit();
+            std::printf("dispatch frame %u reset=%d: %u, %ux%u -> %ux%u",
+                frame, reset, result, renderWidth, renderHeight, outputWidth, outputHeight);
+            if (smoke.timing) {
+                uint64_t ticks[2]{};
+                checked(vkGetQueryPoolResults(device, smoke.timing, 0, 2, sizeof(ticks), ticks,
+                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+                const uint64_t mask = UINT64_MAX >> (64 - timestampBits);
+                const auto elapsed = (ticks[1] - ticks[0]) & mask;
+                std::printf(", GPU %.3f ms", double(elapsed) * deviceProperties.limits.timestampPeriod / 1e6);
+            }
+            std::printf("\n");
+        };
+        auto readback = [&] {
+            smoke.begin();
+            smoke.transition(3, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            copy.imageExtent = {outputWidth, outputHeight, 1};
+            vkCmdCopyImageToBuffer(smoke.command, smoke.images[3].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   smoke.buffers[1].buffer, 1, &copy);
+            smoke.transition(3, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            host.buffer = smoke.buffers[1].buffer;
+            host.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(smoke.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
+            smoke.submit();
+            checked(vkMapMemory(device, smoke.buffers[1].memory, 0, smoke.buffers[1].size, 0, &mapped), "vkMapMemory(readback)");
+            std::vector<uint16_t> pixels(size_t(outputWidth) * outputHeight * 4);
+            std::memcpy(pixels.data(), mapped, pixels.size() * sizeof(uint16_t));
+            vkUnmapMemory(device, smoke.buffers[1].memory);
+            return pixels;
+        };
+        for (uint32_t frame = 0; frame < 3; ++frame) {
+            runFrame(frame, frame == 0);
         }
-        smoke.begin();
-        smoke.transition(3, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        copy.imageExtent = {outputWidth, outputHeight, 1};
-        vkCmdCopyImageToBuffer(smoke.command, smoke.images[3].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               smoke.buffers[1].buffer, 1, &copy);
-        VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        host.buffer = smoke.buffers[1].buffer;
-        host.size = VK_WHOLE_SIZE;
-        vkCmdPipelineBarrier(smoke.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
-        smoke.submit();
-        checked(vkMapMemory(device, smoke.buffers[1].memory, 0, smoke.buffers[1].size, 0, &mapped), "vkMapMemory(readback)");
-        std::vector<uint16_t> pixels(size_t(outputWidth) * outputHeight * 4);
-        std::memcpy(pixels.data(), mapped, pixels.size() * sizeof(uint16_t));
-        vkUnmapMemory(device, smoke.buffers[1].memory);
-        return checkOutput(pixels, outputPath);
+        const auto accumulated = readback();
+        runFrame(3, true);
+        const auto reset = readback();
+        if (accumulated == reset) throw std::runtime_error("reset did not change the accumulated output");
+        std::printf("history check: same inputs produced distinct accumulated and reset frames\n");
+        return checkOutput(accumulated, outputPath) && checkOutput(reset, nullptr);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "upscale smoke: %s\n", error.what());
         return false;

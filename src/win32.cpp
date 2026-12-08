@@ -33,6 +33,8 @@
 #include <utility>
 #include <vector>
 
+#include "trace.h"
+
 #define WINAPI __attribute__((ms_abi))
 
 namespace ffxvk {
@@ -226,13 +228,16 @@ WINAPI uint64_t k_GetTickCount64() {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return uint64_t(t.tv_sec) * 1000 + uint64_t(t.tv_nsec) / 1000000;
 }
+// The performance counter as modern Windows has it: 10 MHz (100 ns ticks) since boot. Code written for Windows relies on
+// that headroom - e.g. counter * 1000000 / frequency - and with a 1 GHz counter that overflowed 64 bits after about
+// 2.5 hours of uptime: AMD's frame generation pacing then waited for a garbage target time and presents stalled.
 WINAPI int k_QueryPerformanceCounter(int64_t* c) {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    *c = int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+    *c = int64_t(t.tv_sec) * 10000000 + t.tv_nsec / 100;
     return 1;
 }
-WINAPI int k_QueryPerformanceFrequency(int64_t* f) { return *f = 1000000000, 1; }
+WINAPI int k_QueryPerformanceFrequency(int64_t* f) { return *f = 10000000, 1; }
 WINAPI void k_GetSystemTimeAsFileTime(uint64_t* ft) {
     timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
@@ -242,7 +247,7 @@ WINAPI int k_MultiByteToWideChar(uint32_t, uint32_t, const char* s, int len, cha
     std::u16string w = utf8ToUtf16(s, len);
     if (len < 0) w += u'\0';
     if (!outLen) return int(w.size());
-    if (int(w.size()) > outLen) return lastError() = 122, 0; // (ERROR_INSUFFICIENT_BUFFER)
+    if (int(w.size()) > outLen) return lastError() = trace::refused(__func__, __LINE__, 122), 0; // (ERROR_INSUFFICIENT_BUFFER)
     std::memcpy(out, w.data(), w.size() * 2);
     return int(w.size());
 }
@@ -251,7 +256,7 @@ WINAPI int k_WideCharToMultiByte(uint32_t, uint32_t, const char16_t* s, int len,
     if (len < 0) n += '\0';
     if (usedDefault) *usedDefault = 0;
     if (!outLen) return int(n.size());
-    if (int(n.size()) > outLen) return lastError() = 122, 0;
+    if (int(n.size()) > outLen) return lastError() = trace::refused(__func__, __LINE__, 122), 0;
     std::memcpy(out, n.data(), n.size());
     return int(n.size());
 }
@@ -273,11 +278,13 @@ WINAPI void k_AcquireSRWLockExclusive(void* lock) {
     auto* w = static_cast<std::atomic<uint32_t>*>(lock);
     uint32_t c = 0;
     if (w->compare_exchange_strong(c, 1)) return;
+    trace::record("srw-contended %p", lock);
     if (c != 2) c = w->exchange(2);
     while (c != 0) {
         futex(lock, FUTEX_WAIT_PRIVATE, 2);
         c = w->exchange(2);
     }
+    trace::record("srw-acquired %p", lock);
 }
 WINAPI void k_ReleaseSRWLockExclusive(void* lock) {
     auto* w = static_cast<std::atomic<uint32_t>*>(lock);
@@ -286,21 +293,28 @@ WINAPI void k_ReleaseSRWLockExclusive(void* lock) {
 WINAPI int k_SleepConditionVariableSRW(void* cv, void* lock, uint32_t ms, uint32_t) {
     auto* seq = static_cast<std::atomic<uint32_t>*>(cv);
     const uint32_t s = seq->load();
+    trace::record("cv-wait %p lock %p timeout %u", cv, lock, ms);
     k_ReleaseSRWLockExclusive(lock);
+    bool timedOut = false;
     if (ms == 0xffffffffu) {
         futex(cv, FUTEX_WAIT_PRIVATE, s);
     } else {
         timespec t{long(ms / 1000), long(ms % 1000) * 1000000};
-        syscall(SYS_futex, cv, FUTEX_WAIT_PRIVATE, s, &t, nullptr, 0);
+        timedOut = syscall(SYS_futex, cv, FUTEX_WAIT_PRIVATE, s, &t, nullptr, 0) == -1 && errno == ETIMEDOUT;
     }
     k_AcquireSRWLockExclusive(lock);
+    trace::record("cv-wait %p %s", cv, timedOut ? "timed out" : "woken");
+    // as on Windows: FALSE with ERROR_TIMEOUT when the time ran out (spurious wake-ups return TRUE, as allowed there)
+    if (timedOut) return lastError() = 1460, 0;
     return 1;
 }
 WINAPI void k_WakeAllConditionVariable(void* cv) {
+    trace::record("cv-wake-all %p", cv);
     static_cast<std::atomic<uint32_t>*>(cv)->fetch_add(1);
     futex(cv, FUTEX_WAKE_PRIVATE, INT_MAX);
 }
 WINAPI void k_WakeConditionVariable(void* cv) {
+    trace::record("cv-wake %p", cv);
     static_cast<std::atomic<uint32_t>*>(cv)->fetch_add(1);
     futex(cv, FUTEX_WAKE_PRIVATE, 1);
 }
@@ -417,6 +431,30 @@ WINAPI void c_CxxThrowException(void*, void*) { die("a C++ exception was thrown 
 WINAPI int c_frame_handler(void*, void*, void*, void*) { return 1; } // (ExceptionContinueSearch: never called without SEH)
 WINAPI void c_std_terminate() { die("std::terminate in AMD's DLL"); }
 WINAPI int c_purecall() { die("a pure virtual call in AMD's DLL"); }
+// (frame generation: the current exception, for its catch blocks - never set, as nothing is thrown through here)
+thread_local void* currentException = nullptr;
+thread_local void* currentExceptionContext = nullptr;
+WINAPI void** c_current_exception() { return &currentException; }
+WINAPI void** c_current_exception_context() { return &currentExceptionContext; }
+// USER32 for the frame generation swapchain's window and monitor checks. A Vulkan swapchain here has no Win32 window: no
+// window is found (EnumWindows lists none), window queries fail as for a stale HWND, and the rectangle helpers are real.
+struct WinRect { int32_t left, top, right, bottom; };
+struct WinPoint { int32_t x, y; };
+WINAPI int u_EnumWindows(void*, intptr_t) { return 1; }
+WINAPI uint32_t u_GetWindowThreadProcessId(void*, uint32_t* pid) { if (pid) *pid = 0; return 0; }
+WINAPI int u_IsWindowVisible(void*) { return 0; }
+WINAPI int u_GetClientRect(void*, WinRect* r) { if (r) *r = {}; return 0; }
+WINAPI int u_ClientToScreen(void*, WinPoint*) { return 0; }
+WINAPI void* u_MonitorFromWindow(void*, uint32_t) { return nullptr; }
+WINAPI int u_GetMonitorInfoW(void*, void*) { return 0; }
+WINAPI int u_OffsetRect(WinRect* r, int32_t dx, int32_t dy) {
+    if (!r) return 0;
+    r->left += dx, r->right += dx, r->top += dy, r->bottom += dy;
+    return 1;
+}
+WINAPI int u_EqualRect(const WinRect* a, const WinRect* b) {
+    return a && b && a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom;
+}
 WINAPI void c_type_info_destroy_list(void*) {}
 struct StdExceptionData {
     const char* what;
@@ -544,8 +582,8 @@ WINAPI int c_stdio_common_vswprintf_s(uint64_t, char16_t* buf, size_t count, con
 
 // ---- MSVCP140: std::mutex's in-place storage (a pthread mutex in it), the error throwers
 WINAPI void p_Mtx_init_in_situ(void* m, int) { pthread_mutex_init(static_cast<pthread_mutex_t*>(m), nullptr); }
-WINAPI int p_Mtx_lock(void* m) { return pthread_mutex_lock(static_cast<pthread_mutex_t*>(m)), 0; }
-WINAPI int p_Mtx_unlock(void* m) { return pthread_mutex_unlock(static_cast<pthread_mutex_t*>(m)), 0; }
+WINAPI int p_Mtx_lock(void* m) { trace::record("mtx-lock %p", m); pthread_mutex_lock(static_cast<pthread_mutex_t*>(m)); trace::record("mtx-held %p", m); return 0; }
+WINAPI int p_Mtx_unlock(void* m) { trace::record("mtx-unlock %p", m); return pthread_mutex_unlock(static_cast<pthread_mutex_t*>(m)), 0; }
 WINAPI void p_Throw_Cpp_error(int code) { die(("std::_Throw_Cpp_error(" + std::to_string(code) + ")").c_str()); }
 WINAPI void p_Xlength_error(const char* s) { die((std::string("std::length_error: ") + (s ? s : "")).c_str()); }
 WINAPI void p_Xout_of_range(const char* s) { die((std::string("std::out_of_range: ") + (s ? s : "")).c_str()); }
@@ -619,6 +657,14 @@ const std::map<std::string, void*>& table() {
         F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", c_stdio_common_vswprintf_s),
         F("vcruntime140.dll", "_CxxThrowException", c_CxxThrowException), F("vcruntime140.dll", "__C_specific_handler", c_frame_handler),
         F("vcruntime140_1.dll", "__CxxFrameHandler4", c_frame_handler), F("vcruntime140.dll", "__std_terminate", c_std_terminate),
+        F("api-ms-win-crt-runtime-l1-1-0.dll", "terminate", c_std_terminate),
+        F("vcruntime140.dll", "__current_exception", c_current_exception),
+        F("vcruntime140.dll", "__current_exception_context", c_current_exception_context),
+        F("user32.dll", "EnumWindows", u_EnumWindows), F("user32.dll", "GetWindowThreadProcessId", u_GetWindowThreadProcessId),
+        F("user32.dll", "IsWindowVisible", u_IsWindowVisible), F("user32.dll", "GetClientRect", u_GetClientRect),
+        F("user32.dll", "ClientToScreen", u_ClientToScreen), F("user32.dll", "MonitorFromWindow", u_MonitorFromWindow),
+        F("user32.dll", "GetMonitorInfoW", u_GetMonitorInfoW), F("user32.dll", "OffsetRect", u_OffsetRect),
+        F("user32.dll", "EqualRect", u_EqualRect),
         F("vcruntime140.dll", "_purecall", c_purecall), F("vcruntime140.dll", "__std_type_info_destroy_list", c_type_info_destroy_list),
         F("vcruntime140.dll", "__std_exception_copy", c_std_exception_copy),
         F("vcruntime140.dll", "__std_exception_destroy", c_std_exception_destroy),

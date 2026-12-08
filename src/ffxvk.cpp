@@ -8,6 +8,9 @@
 #include "vk_thunks.h"
 #include "win32.h"
 
+#include "ffx_framegeneration.h"
+#include "vk/ffx_api_framegeneration_vk.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -15,6 +18,8 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -98,6 +103,97 @@ const ffxAllocationCallbacks* bridgeAlloc(const ffxAllocationCallbacks* cb) {
     return &ms;
 }
 
+// ---- frame generation: callbacks the DLL keeps and calls later (from its own threads), and the swapchain functions it
+// hands back. Unlike the per-call swaps below these must outlive the call.
+//
+// A callback with a user context: the context replaced by a record holding the Linux callback and the program's own
+// context, one per (callback, context) pair - configure is called every frame, so records are reused, never freed.
+struct CallbackRecord { void* native; void* context; };
+std::mutex callbackMutex;
+std::map<std::pair<void*, void*>, std::unique_ptr<CallbackRecord>> callbackRecords;
+CallbackRecord* callbackRecord(void* native, void* context) {
+    std::lock_guard<std::mutex> lock(callbackMutex);
+    auto& r = callbackRecords[{native, context}];
+    if (!r) r.reset(new CallbackRecord{native, context});
+    return r.get();
+}
+__attribute__((ms_abi)) ffxReturnCode_t msPresentCallback(ffxCallbackDescFrameGenerationPresent* params, void* record) {
+    auto* r = static_cast<CallbackRecord*>(record);
+    return reinterpret_cast<FfxApiPresentCallbackFunc>(r->native)(params, r->context);
+}
+__attribute__((ms_abi)) ffxReturnCode_t msFrameGenerationCallback(ffxDispatchDescFrameGeneration* params, void* record) {
+    auto* r = static_cast<CallbackRecord*>(record);
+    return reinterpret_cast<FfxApiFrameGenerationDispatchFunc>(r->native)(params, r->context);
+}
+// VkQueueInfoFFXAPI::submitFunc has no context: one slot per queue of the swapchain description (the latest swapchain's)
+std::atomic<PFN_vkQueueSubmitFFXAPI> nativeSubmit[4];
+template <int Slot>
+__attribute__((ms_abi)) VkResult msSubmit(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    return nativeSubmit[Slot].load()(count, submits, fence);
+}
+using MsSubmit = VkResult __attribute__((ms_abi)) (*)(uint32_t, const VkSubmitInfo*, VkFence);
+constexpr MsSubmit msSubmits[4] = {&msSubmit<0>, &msSubmit<1>, &msSubmit<2>, &msSubmit<3>};
+
+// The swapchain functions the DLL returns (FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK), Microsoft x64, wrapped for
+// Linux callers (one frame generation swapchain at a time). Allocation callbacks are not passed on: theirs would be
+// Linux functions called with the DLL's convention (Unreal passes none).
+struct MsSwapchainFunctions {
+    VkResult __attribute__((ms_abi)) (*create)(VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*, void*);
+    void __attribute__((ms_abi)) (*destroy)(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*, void*);
+    VkResult __attribute__((ms_abi)) (*getImages)(VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
+    VkResult __attribute__((ms_abi)) (*acquire)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
+    VkResult __attribute__((ms_abi)) (*present)(VkQueue, const VkPresentInfoKHR*);
+    void __attribute__((ms_abi)) (*setHdrMetadata)(VkDevice, uint32_t, const VkSwapchainKHR*, const VkHdrMetadataEXT*);
+    uint64_t __attribute__((ms_abi)) (*lastPresentCount)(VkSwapchainKHR);
+};
+MsSwapchainFunctions msSwapchain{};
+VkResult fgCreateSwapchain(VkDevice d, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks*, VkSwapchainKHR* out, void* context) {
+    ffxvk::ensureThread();
+    return msSwapchain.create(d, info, nullptr, out, context);
+}
+void fgDestroySwapchain(VkDevice d, VkSwapchainKHR swapchain, const VkAllocationCallbacks*, void* context) {
+    ffxvk::ensureThread();
+    msSwapchain.destroy(d, swapchain, nullptr, context);
+}
+VkResult fgGetSwapchainImages(VkDevice d, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images) {
+    ffxvk::ensureThread();
+    return msSwapchain.getImages(d, swapchain, count, images);
+}
+VkResult fgAcquireNextImage(VkDevice d, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) {
+    ffxvk::ensureThread();
+    return msSwapchain.acquire(d, swapchain, timeout, semaphore, fence, index);
+}
+VkResult fgQueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    ffxvk::ensureThread();
+    return msSwapchain.present(queue, info);
+}
+void fgSetHdrMetadata(VkDevice d, uint32_t count, const VkSwapchainKHR* swapchains, const VkHdrMetadataEXT* metadata) {
+    ffxvk::ensureThread();
+    msSwapchain.setHdrMetadata(d, count, swapchains, metadata);
+}
+uint64_t fgLastPresentCount(VkSwapchainKHR swapchain) {
+    ffxvk::ensureThread();
+    return msSwapchain.lastPresentCount(swapchain);
+}
+// the query's outputs, as the DLL filled them, replaced by the Linux wrappers above
+void wrapSwapchainFunctions(ffxQueryDescSwapchainReplacementFunctionsVK* q) {
+    auto take = [](auto& slot, auto* from) { slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(from); };
+    take(msSwapchain.create, q->pOutCreateSwapchainFFXAPI);
+    take(msSwapchain.destroy, q->pOutDestroySwapchainFFXAPI);
+    take(msSwapchain.getImages, q->pOutGetSwapchainImagesKHR);
+    take(msSwapchain.acquire, q->pOutAcquireNextImageKHR);
+    take(msSwapchain.present, q->pOutQueuePresentKHR);
+    take(msSwapchain.setHdrMetadata, q->pOutSetHdrMetadataEXT);
+    take(msSwapchain.lastPresentCount, q->pOutGetLastPresentCountFFXAPI);
+    q->pOutCreateSwapchainFFXAPI = msSwapchain.create ? &fgCreateSwapchain : nullptr;
+    q->pOutDestroySwapchainFFXAPI = msSwapchain.destroy ? &fgDestroySwapchain : nullptr;
+    q->pOutGetSwapchainImagesKHR = msSwapchain.getImages ? &fgGetSwapchainImages : nullptr;
+    q->pOutAcquireNextImageKHR = msSwapchain.acquire ? &fgAcquireNextImage : nullptr;
+    q->pOutQueuePresentKHR = msSwapchain.present ? &fgQueuePresent : nullptr;
+    q->pOutSetHdrMetadataEXT = msSwapchain.setHdrMetadata ? &fgSetHdrMetadata : nullptr;
+    q->pOutGetLastPresentCountFFXAPI = msSwapchain.lastPresentCount ? &fgLastPresentCount : nullptr;
+}
+
 // each Linux function pointer in a description chain swapped for its bridge, put back after
 struct Swaps {
     std::vector<std::pair<void**, void*>> undo;
@@ -127,6 +223,30 @@ struct Swaps {
             case FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: {
                 auto* d = reinterpret_cast<ffxCreateContextDescUpscale*>(h);
                 if (d->fpMessage) appMessage = d->fpMessage, swap(reinterpret_cast<void**>(&d->fpMessage), reinterpret_cast<void*>(&msMessage));
+                break;
+            }
+            case FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION: {
+                auto* d = reinterpret_cast<ffxConfigureDescFrameGeneration*>(h);
+                if (d->presentCallback) {
+                    CallbackRecord* r = callbackRecord(reinterpret_cast<void*>(d->presentCallback), d->presentCallbackUserContext);
+                    swap(reinterpret_cast<void**>(&d->presentCallback), reinterpret_cast<void*>(&msPresentCallback));
+                    swap(&d->presentCallbackUserContext, r);
+                }
+                if (d->frameGenerationCallback) {
+                    CallbackRecord* r = callbackRecord(reinterpret_cast<void*>(d->frameGenerationCallback), d->frameGenerationCallbackUserContext);
+                    swap(reinterpret_cast<void**>(&d->frameGenerationCallback), reinterpret_cast<void*>(&msFrameGenerationCallback));
+                    swap(&d->frameGenerationCallbackUserContext, r);
+                }
+                break;
+            }
+            case FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK: {
+                auto* d = reinterpret_cast<ffxCreateContextDescFrameGenerationSwapChainVK*>(h);
+                VkQueueInfoFFXAPI* queues[4] = {&d->gameQueue, &d->asyncComputeQueue, &d->presentQueue, &d->imageAcquireQueue};
+                for (int i = 0; i < 4; ++i)
+                    if (queues[i]->submitFunc) {
+                        nativeSubmit[i] = queues[i]->submitFunc;
+                        swap(reinterpret_cast<void**>(&queues[i]->submitFunc), reinterpret_cast<void*>(msSubmits[i]));
+                    }
                 break;
             }
             case FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG: {
@@ -387,6 +507,8 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) {
         s.chain(desc);
         result = entries.query(context, desc);
     }
+    if (result == FFX_API_RETURN_OK && desc && desc->type == FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK)
+        wrapSwapchainFunctions(reinterpret_cast<ffxQueryDescSwapchainReplacementFunctionsVK*>(desc));
     // a context of the second instance: the version the program knows it by
     if (result == FFX_API_RETURN_OK && desc && desc->type == FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION) {
         auto* q = reinterpret_cast<ffxQueryGetProviderVersion*>(desc);

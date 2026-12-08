@@ -1,4 +1,9 @@
+#include <chrono>
 #include "vk_thunks.h"
+#include "trace.h"
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <string>
 #include "spirv_images.h"
 #include "adapter.h"
 
@@ -326,6 +331,83 @@ __attribute__((ms_abi)) int32_t msUpdateProvider(VkDevice, void* data, uint32_t 
     return result;
 }
 
+// ---- FFXVK_TRACE_RING (trace.h): the DLL's queue submissions and CPU semaphore waits/signals, with timeline values
+__attribute__((ms_abi)) VkResult msQueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo* submits, VkFence fence) {
+    trace::submit("dll", queue, n, submits);
+    return r_vkQueueSubmit(queue, n, submits, fence);
+}
+__attribute__((ms_abi)) VkResult msQueueSubmit2(VkQueue queue, uint32_t n, const VkSubmitInfo2* submits, VkFence fence) {
+    if (trace::enabled())
+        for (uint32_t i = 0; i < n; ++i) {
+            std::string line;
+            for (uint32_t w = 0; w < submits[i].waitSemaphoreInfoCount; ++w) {
+                trace::noteSemaphore(submits[i].pWaitSemaphoreInfos[w].semaphore);
+                line += " W" + std::to_string(uint64_t(submits[i].pWaitSemaphoreInfos[w].semaphore)) + ">=" + std::to_string(submits[i].pWaitSemaphoreInfos[w].value);
+            }
+            for (uint32_t g = 0; g < submits[i].signalSemaphoreInfoCount; ++g) {
+                trace::noteSemaphore(submits[i].pSignalSemaphoreInfos[g].semaphore);
+                line += " S" + std::to_string(uint64_t(submits[i].pSignalSemaphoreInfos[g].semaphore)) + "=" + std::to_string(submits[i].pSignalSemaphoreInfos[g].value);
+            }
+            trace::record("submit2[dll] q%llx%s", (unsigned long long)uintptr_t(queue), line.c_str());
+        }
+    return r_vkQueueSubmit2(queue, n, submits, fence);
+}
+__attribute__((ms_abi)) VkResult msWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
+    const auto waitStart = std::chrono::steady_clock::now();
+    auto elapsed = [&] { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()); };
+    if (!trace::enabled()) {
+        const VkResult r = r_vkWaitSemaphores(device, info, timeout);
+        trace::countCpuWait(elapsed(), r);
+        return r;
+    }
+    std::string line;
+    for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
+        trace::noteSemaphore(info->pSemaphores[i]);
+        char item[64];
+        std::snprintf(item, sizeof item, " %llx>=%llu", (unsigned long long)uint64_t(info->pSemaphores[i]), (unsigned long long)info->pValues[i]);
+        line += item;
+    }
+    trace::record("cpu-wait%s timeout %llu flags %u", line.c_str(), (unsigned long long)timeout, info->flags);
+    const VkResult r = r_vkWaitSemaphores(device, info, timeout);
+    trace::countCpuWait(elapsed(), r);
+    trace::record("cpu-wait done -> %d", r);
+    return r;
+}
+__attribute__((ms_abi)) VkResult msSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo* info) {
+    trace::noteSemaphore(info->semaphore);
+    trace::record("cpu-signal %llx=%llu", (unsigned long long)uint64_t(info->semaphore), (unsigned long long)info->value);
+    return r_vkSignalSemaphore(device, info);
+}
+
+__attribute__((ms_abi)) VkResult msAcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
+                                                     VkFence fence, uint32_t* index) {
+    const VkResult r = r_vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, index);
+    trace::record("real-acquire sc%llx timeout %llu sem %llx -> %d index %u", (unsigned long long)uint64_t(swapchain),
+                  (unsigned long long)timeout, (unsigned long long)uint64_t(semaphore), r, index ? *index : ~0u);
+    return r;
+}
+__attribute__((ms_abi)) VkResult msQueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    trace::record("real-present q%llx index %u waits %u", (unsigned long long)uintptr_t(queue),
+                  info->swapchainCount ? info->pImageIndices[0] : ~0u, info->waitSemaphoreCount);
+    const VkResult r = r_vkQueuePresentKHR(queue, info);
+    trace::countPresent(r);
+    trace::record("real-present done -> %d", r);
+    return r;
+}
+__attribute__((ms_abi)) VkResult msGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t* value) {
+    const VkResult r = r_vkGetSemaphoreCounterValue(device, semaphore, value);
+    // (polled constantly: recorded only when the value changed for that semaphore since the last poll on this thread)
+    if (trace::enabled()) {
+        thread_local VkSemaphore lastSemaphore = VK_NULL_HANDLE;
+        thread_local uint64_t lastValue = ~0ull;
+        if (semaphore != lastSemaphore || *value != lastValue) {
+            trace::record("counter %llx = %llu", (unsigned long long)uint64_t(semaphore), (unsigned long long)*value);
+            lastSemaphore = semaphore, lastValue = *value;
+        }
+    }
+    return r;
+}
+
 // the hand-written wrappers in place of the generated ones (null: the generated one)
 PFN_vkVoidFunction special(const char* name) {
     if (std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msProperties2);
@@ -337,6 +419,13 @@ PFN_vkVoidFunction special(const char* name) {
     if (std::strcmp(name, "vkCreateComputePipelines") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msCreateComputePipelines);
     if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msCmdPipelineBarrier);
     if (std::strcmp(name, "vkCreateImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msCreateImage);
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msQueueSubmit);
+    if (std::strcmp(name, "vkQueueSubmit2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msQueueSubmit2);
+    if (std::strcmp(name, "vkWaitSemaphores") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msWaitSemaphores);
+    if (std::strcmp(name, "vkSignalSemaphore") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msSignalSemaphore);
+    if (std::strcmp(name, "vkAcquireNextImageKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msAcquireNextImage);
+    if (std::strcmp(name, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msQueuePresent);
+    if (std::strcmp(name, "vkGetSemaphoreCounterValue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msGetSemaphoreCounterValue);
     return nullptr;
 }
 

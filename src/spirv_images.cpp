@@ -70,6 +70,18 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
     spvContextDestroy(context);
     if (parsed != SPV_SUCCESS) return invalid(problem);
 
+    bool matrixConversions = false;
+    if (driverCompatibility) {
+        for (auto& i : instructions) {
+            if (i.op() == Op::OpCapability && i.words[1] == uint32_t(spv::Capability::CooperativeMatrixConversionsNV)) {
+                // AMD SDK 2.4.0's FP8 modules use NV's spelling for matrix use
+                // conversions. RADV exposes the equivalent standardized EXT feature.
+                i.words[1] = uint32_t(spv::Capability::CooperativeMatrixConversionsEXT);
+                matrixConversions = true;
+            }
+        }
+    }
+
     std::unordered_set<uint32_t> halves;
     std::unordered_set<uint32_t> defined;
     std::unordered_map<uint32_t, uint32_t> valueTypes;
@@ -125,7 +137,28 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
                 paddedWrites.insert(i.words[3]);
         }
     }
-    if (!hasHalfImages && formatless.empty() && paddedWrites.empty()) return {};
+    // DXC left function-local copies of image handles in the FP8 prepass.
+    // Vulkan forbids these stores. Remove only the locals that are never read
+    // or passed to another instruction.
+    std::unordered_set<uint32_t> deadLocalImages;
+    if (driverCompatibility) {
+        for (const auto& i : instructions) {
+            if (i.op() != Op::OpVariable || i.words[3] != uint32_t(spv::StorageClass::Function) ||
+                !types.contains(i.type)) continue;
+            const auto& pointer = *types.at(i.type);
+            if (pointer.op() == Op::OpTypePointer && types.contains(pointer.words[3]) &&
+                types.at(pointer.words[3])->op() == Op::OpTypeImage)
+                deadLocalImages.insert(i.result);
+        }
+        for (const auto& i : instructions) {
+            for (auto offset : i.references) {
+                if (i.op() == Op::OpStore && offset == 1) continue;
+                deadLocalImages.erase(i.words[offset]);
+            }
+        }
+    }
+    if (!hasHalfImages && formatless.empty() && paddedWrites.empty() &&
+        !matrixConversions && deadLocalImages.empty()) return {};
 
     // Keep generated IDs below SPIR-V's maximum bound and guard hostile input overflow.
     uint32_t next = code[3];
@@ -219,6 +252,18 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
     for (auto& i : instructions) {
         for (auto offset : i.references) i.words[offset] = resolve(i.words[offset]);
         if (aliases.contains(i.result)) continue;
+        if (deadLocalImages.contains(i.result) ||
+            (i.op() == Op::OpStore && deadLocalImages.contains(i.words[1]))) continue;
+        if (matrixConversions && i.op() == Op::OpExtension &&
+            std::strcmp(reinterpret_cast<const char*>(i.words.data() + 1), "SPV_NV_cooperative_matrix2") == 0) {
+            constexpr char extension[] = "SPV_EXT_cooperative_matrix_maintenance1";
+            const size_t offset = output.words.size();
+            const uint32_t wordCount = 1 + (sizeof(extension) + 3) / 4;
+            output.words.resize(offset + wordCount);
+            output.words[offset] = (wordCount << 16) | uint32_t(Op::OpExtension);
+            std::memcpy(output.words.data() + offset + 1, extension, sizeof(extension));
+            continue;
+        }
         if (i.op() == Op::OpTypeImage && !floatAdded) {
             emit(output.words, Op::OpTypeFloat, {full, 32});
             floatAdded = true;

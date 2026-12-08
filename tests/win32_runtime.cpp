@@ -76,7 +76,19 @@ int main() {
     assert(wait(manual, 0) == 0 && wait(manual, 0) == 0);
     assert(resetEvent(manual));
     assert(wait(manual, 0) == 258);
-    assert(!createEvent(nullptr, 0, 0, u"named") && ffxvk::lastError() == 50);
+    // Named events (AMD's frame-generation swapchain names all three of its events): created, then shared by name
+    void* named = createEvent(nullptr, 0, 0, u"named");
+    assert(named && ffxvk::lastError() == 0);
+    void* again = createEvent(nullptr, 1, 1, u"named");   // existing name: same object, flags ignored
+    assert(again && again != named && ffxvk::lastError() == 183);
+    assert(wait(again, 0) == 258);
+    assert(setEvent(named) && wait(again, 0) == 0 && wait(named, 0) == 258);   // one auto-reset object
+    assert(close(named) && close(again));
+    void* fresh = createEvent(nullptr, 0, 1, u"named");   // the name died with its last handle
+    assert(fresh && ffxvk::lastError() == 0 && wait(fresh, 0) == 0);
+    assert(close(fresh));
+    int security = 0;
+    assert(!createEvent(&security, 0, 0, nullptr) && ffxvk::lastError() == 50);
 
     Job job{manual};
     uint32_t tid = 0;

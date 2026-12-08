@@ -26,9 +26,9 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc
 
 add_library(ffx_vk_linux SHARED
     src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp
-    src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp
+    src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp src/trace.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
-target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include third_party/ffx/framegeneration/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread OpenSSL::Crypto ${SPIRV_TOOLS_LIBRARY} PkgConfig::DRM)
 set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecated-declarations)
@@ -36,6 +36,9 @@ target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecate
 add_executable(peinfo tools/peinfo.cpp)
 add_executable(ffxquery tools/ffxquery.cpp tools/upscale_smoke.cpp)
 target_link_libraries(ffxquery PRIVATE ffx_vk_linux Vulkan::Vulkan)
+# fgsmoke: frame generation (swapchain + context) on a headless surface
+add_executable(fgsmoke tools/fgsmoke.cpp)
+target_link_libraries(fgsmoke PRIVATE ffx_vk_linux Vulkan::Vulkan)
 
 # ffxasync: FSR on a compute-only queue against the graphics queue (needs glslc for its load shader)
 find_program(GLSLC glslc)
@@ -55,8 +58,8 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(runtime_checks tests/win32_runtime.cpp src/win32_runtime.cpp src/teb.cpp)
-    target_include_directories(runtime_checks PRIVATE src)
+    add_executable(runtime_checks tests/win32_runtime.cpp src/win32_runtime.cpp src/teb.cpp src/trace.cpp)
+    target_include_directories(runtime_checks PRIVATE src include)
     target_link_libraries(runtime_checks PRIVATE pthread)
     target_compile_options(runtime_checks PRIVATE -UNDEBUG)
     add_test(NAME windows_runtime COMMAND runtime_checks)

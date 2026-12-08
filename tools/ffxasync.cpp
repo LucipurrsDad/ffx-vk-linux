@@ -16,6 +16,7 @@
 //            [--output rgba16f|rgba8|r11g11b10]   the output image's format (rgba16f: an HDR pipeline's; FSR 4's last pass
 //                                                  costs more with it on RADV unless FSR's own images are linear)
 #include "ffx_vk_linux.h"
+#include "fsr4_vulkan_features.h"
 
 #include <algorithm>
 #include <array>
@@ -399,6 +400,8 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceCoherentMemoryFeaturesAMD coherent{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD};
         if (has(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME), derivatives.pNext = f13.pNext, f13.pNext = &derivatives;
         if (has(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME)) extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME), coherent.pNext = f13.pNext, f13.pNext = &coherent;
+        Fsr4VulkanFeatures fp8;
+        fp8.append(f13, extensions, has);
         vkGetPhysicalDeviceFeatures2(b.gpu, &feats);
         feats.features.robustBufferAccess = VK_FALSE;
         const float priority = 1.0f;
@@ -450,7 +453,12 @@ int main(int argc, char** argv) {
         up.maxRenderSize = {b.renderW, b.renderH};
         up.maxUpscaleSize = {outW, outH};
         if (ffxCreateContext(&b.context, &up.header, nullptr) != FFX_API_RETURN_OK) throw std::runtime_error("ffxCreateContext");
-        std::printf("%s; FSR %s; %ux%u -> %ux%u; queue families %u (graphics) and %u (compute only)\n", props.deviceName, chosenName,
+        ffxQueryGetProviderVersion active{};
+        active.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        if (ffxQuery(&b.context, &active.header) != FFX_API_RETURN_OK || active.versionId != chosen)
+            throw std::runtime_error("FSR context did not select the requested provider");
+        std::printf("%s; FSR %s (requested %s, active ID %016llx); %ux%u -> %ux%u; queue families %u (graphics) and %u (compute only)\n",
+                    props.deviceName, active.versionName, chosenName, (unsigned long long)active.versionId,
                     b.renderW, b.renderH, outW, outH, b.graphicsFamily, b.computeFamily);
 
         // images (both slots), command buffers, semaphores, the load pipeline

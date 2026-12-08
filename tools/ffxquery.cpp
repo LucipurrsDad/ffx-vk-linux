@@ -1,5 +1,8 @@
 // Exercise the native SDK/provider path, optionally recording and checking a real upscale.
 #include "ffx_vk_linux.h"
+#include "ffx_framegeneration.h"
+#include "vk/ffx_api_framegeneration_vk.h"
+#include "fsr4_vulkan_features.h"
 #include "upscale_smoke.h"
 
 #include <atomic>
@@ -38,6 +41,7 @@ struct Vulkan {
 
 int main(int argc, char** argv) {
     bool requireFsr4 = false, dispatch = false, validate = false, computeQueue = false;
+    bool framegen = false;   // --framegen: list the frame generation and its swapchain providers
     const char* directory = nullptr;
     const char* output = nullptr;
     const char* model = nullptr;
@@ -45,6 +49,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--require-fsr4") requireFsr4 = true;
         else if (arg == "--dispatch") dispatch = true;
+        else if (arg == "--framegen") framegen = true;
         else if (arg == "--validate") validate = true;
         else if (arg == "--compute-queue") computeQueue = true;
         else if (arg == "--output" && i + 1 < argc) { output = argv[++i]; dispatch = true; }
@@ -53,7 +58,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown or incomplete argument: %s\n", argv[i]); return 2; }
     }
     if (!directory) {
-        std::fprintf(stderr, "ffxquery <SDK DLL directory> [--require-fsr4] [--dispatch] [--validate] [--compute-queue] [--output image.ppm] [--model lite]\n");
+        std::fprintf(stderr, "ffxquery <SDK DLL directory> [--require-fsr4] [--dispatch] [--validate] [--compute-queue] [--output image.ppm] [--model lite] [--framegen]\n");
         return 2;
     }
     Vulkan vk;
@@ -131,7 +136,14 @@ int main(int argc, char** argv) {
         extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
         coherent.pNext = f13.pNext; f13.pNext = &coherent;
     }
+    Fsr4VulkanFeatures fp8;
+    fp8.append(f13, extensions, supports);
     vkGetPhysicalDeviceFeatures2(gpu, &feats);
+    std::printf("features: float16=%u int8=%u dot=%u subgroupSizeControl=%u storageRead/WriteWithoutFormat=%u/%u derivativesLinear=%u cooperativeMatrix=%u matrixConversions=%u float8=%u float8Matrix=%u\n",
+        f12.shaderFloat16, f12.shaderInt8, f13.shaderIntegerDotProduct, f13.subgroupSizeControl,
+        feats.features.shaderStorageImageReadWithoutFormat, feats.features.shaderStorageImageWriteWithoutFormat,
+        derivatives.computeDerivativeGroupLinear, fp8.matrix.cooperativeMatrix,
+        fp8.conversions.cooperativeMatrixConversions, fp8.float8.shaderFloat8, fp8.float8.shaderFloat8CooperativeMatrix);
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family; q.queueCount = 1; q.pQueuePriorities = &priority;
@@ -146,6 +158,30 @@ int main(int argc, char** argv) {
     // (--model lite: FSR 4 Lite, chosen after the load as a program's option would - the driver DLL's second instance)
     if (model && ffxvkFsr4Model(model) != 0) { std::fprintf(stderr, "ffxvkFsr4Model: %s\n", ffxvkError()); return 1; }
     VkDeviceContext dc{vk.device, gpu, vkGetDeviceProcAddr};
+    if (framegen) {
+        // Frame generation lives in amd_fidelityfx_framegeneration_vk.dll, loaded by AMD's loader on first use.
+        const std::pair<uint64_t, const char*> kinds[] = {
+            {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, "frame generation"},
+            {FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK, "frame generation swapchain"}};
+        for (const auto& [type, label] : kinds) {
+            uint64_t n = 0;
+            ffxQueryDescGetVersions fv{};
+            fv.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+            fv.createDescType = type;
+            fv.device = &dc; fv.outputCount = &n;
+            ffxReturnCode_t fr = ffxQuery(nullptr, &fv.header);
+            if (fr != FFX_API_RETURN_OK || !n || n > 64) {
+                std::fprintf(stderr, "%s versions query failed: %u (%llu versions)\n", label, fr, (unsigned long long)n); return 1;
+            }
+            std::vector<uint64_t> fids(n);
+            std::vector<const char*> fnames(n);
+            fv.versionIds = fids.data(); fv.versionNames = fnames.data();
+            if (ffxQuery(nullptr, &fv.header) != FFX_API_RETURN_OK) return 1;
+            std::printf("%s:\n", label);
+            for (uint64_t i = 0; i < n; ++i)
+                std::printf("  %016llx %s\n", (unsigned long long)fids[i], fnames[i] ? fnames[i] : "?");
+        }
+    }
     uint64_t count = 0;
     ffxQueryDescGetVersions v{};
     v.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
@@ -163,9 +199,9 @@ int main(int argc, char** argv) {
     uint64_t fsr4 = 0;
     for (uint64_t i = 0; i < count; ++i) {
         std::printf("  %016llx %s\n", (unsigned long long)ids[i], names[i] ? names[i] : "?");
-        if (names[i] && names[i][0] == '4' && names[i][1] == '.') fsr4 = ids[i];
+        if (ids[i] == 0xf5a5ca1e01001002) fsr4 = ids[i];
     }
-    if (requireFsr4 && !fsr4) { std::fprintf(stderr, "FSR 4 required but unavailable; refusing fallback\n"); return 1; }
+    if (requireFsr4 && !fsr4) { std::fprintf(stderr, "FSR 4.1.2 required but unavailable; refusing fallback\n"); return 1; }
     ffxCreateContextDescUpscaleVersion version{};
     version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
     version.version = FFX_UPSCALER_VERSION;
